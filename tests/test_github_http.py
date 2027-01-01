@@ -250,6 +250,125 @@ class GitHubHTTPTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), body)
         self.assertEqual(len(self.calls), 2)
 
+    def test_malformed_retry_after_preserves_valid_reset(self):
+        self.responses.extend([
+            Reply(302, headers={
+                "Location": LOCATION, "Retry-After": "bad",
+                "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(self.now + 300),
+            }),
+            Reply(),
+        ])
+        self.assert_safe_error(self.download)
+        self.assertFalse(self.path.exists())
+        self.now += 300
+        self.assert_safe_error(lambda: self.client.get(PATH))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.waits, [])
+        self.now += 1
+        self.assertEqual(self.client.get(PATH), {})
+
+    def test_malformed_reset_preserves_valid_retry_after(self):
+        self.responses.extend([
+            Reply(302, headers={
+                "Location": LOCATION, "Retry-After": "300",
+                "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "private",
+            }),
+            Reply(),
+        ])
+        self.assert_safe_error(self.download)
+        self.assertFalse(self.path.exists())
+        self.now += 299
+        self.assert_safe_error(lambda: self.client.get(PATH))
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.waits, [])
+        self.now += 1
+        self.assertEqual(self.client.get(PATH), {})
+
+    def test_malformed_limit_headers_do_not_trigger_wait_or_redirect(self):
+        for headers in (
+            {"Retry-After": "9" * 5000},
+            {"Retry-After": "1, 2"},
+            {"Retry-After": "-1"},
+            {"Retry-After": "Wed, 01 Jan 2025 00:00:00"},
+            {"X-RateLimit-Remaining": "bad", "X-RateLimit-Reset": "bad"},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "9" * 5000},
+            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "bad", "Retry-After": "bad"},
+        ):
+            with self.subTest(headers=headers):
+                self.responses.append(Reply(302, headers={"Location": LOCATION, **headers}))
+                self.assert_safe_error(self.download)
+                self.assertFalse(self.path.exists())
+                self.assertEqual(self.responses, [])
+                calls = len(self.calls)
+                self.assert_safe_error(lambda: self.client.get(PATH))
+                self.assertEqual(len(self.calls), calls)
+                self.now += 60
+        self.assertEqual(self.waits, [])
+        self.assertTrue(all(call[0] == "api.github.com" for call in self.calls))
+
+    def test_malformed_storage_header_cannot_cancel_api_reset(self):
+        self.responses.extend([
+            Reply(302, headers={
+                "Location": LOCATION, "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset": str(self.now + 300),
+            }),
+            Reply(503, headers={"Retry-After": "bad"}),
+            Reply(),
+        ])
+        self.assert_safe_error(self.download)
+        self.assertFalse(self.path.exists())
+        self.now += 300
+        self.assert_safe_error(lambda: self.client.get(PATH))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.waits, [])
+        self.now += 1
+        self.assertEqual(self.client.get(PATH), {})
+
+    def test_redirect_retry_after_delays_only_the_storage_request(self):
+        self.responses.extend([
+            Reply(302, headers={"Location": LOCATION, "Retry-After": "10"}),
+            Reply(body=b"abc"),
+        ])
+        self.download()
+        self.assertEqual(self.waits, [10])
+        self.assertEqual(self.path.read_bytes(), b"abc")
+        self.assertEqual(self.calls[1][2], {})
+
+    def test_redirect_retry_after_and_api_reset_have_independent_deadlines(self):
+        self.responses.extend([
+            Reply(302, headers={
+                "Location": LOCATION, "Retry-After": formatdate(self.now + 10, usegmt=True),
+                "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(self.now + 300),
+            }),
+            Reply(body=b"abc"), Reply(),
+        ])
+        self.download()
+        self.assertEqual(self.waits, [10])
+        self.assert_safe_error(lambda: self.client.get(PATH))
+        self.assertEqual(len(self.calls), 2)
+        self.now += 291
+        self.assertEqual(self.client.get(PATH), {})
+
+    def test_redirect_retry_after_over_budget_stops_before_storage(self):
+        self.responses.extend([
+            Reply(302, headers={"Location": LOCATION, "Retry-After": "61"}),
+            Reply(body=b"abc"),
+        ])
+        self.assert_safe_error(self.download)
+        self.assertEqual(self.waits, [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.path.exists())
+
+    def test_redirect_retry_after_shares_wait_budget_with_retries(self):
+        self.responses.extend([
+            Reply(302, headers={"Location": LOCATION, "Retry-After": "59"}),
+            Reply(503),
+        ])
+        self.assert_safe_error(self.download)
+        self.assertEqual(self.waits, [59])
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.path.exists())
+
     def test_reject_untrusted_redirects_before_contacting_storage(self):
         for location in (
             None, "/local", "http://" + HOST + "/file", "https://api.github.com/file",

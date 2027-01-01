@@ -176,7 +176,9 @@ class Transaction:
             if entry.phase in {"manual_switch", "reverting"}:
                 return self._return_code(db, entry)
             if entry.phase in {"stopping", "preparing", "switching", "probing"}:
-                return self._rollback(db, replace(entry, reason="interrupted"))
+                if not entry.reason:
+                    entry = replace(entry, reason="interrupted")
+                return self._rollback(db, entry)
             if expected_current is not None:
                 if entry.current != expected_current or not entry.previous:
                     return Result("deferred", expected_current, entry.current, entry.previous,
@@ -289,6 +291,13 @@ class Transaction:
             raise RuntimeError("unexpected release pointer")
         self.adapter.verify(release)
 
+    def _retry_recovery(self, db, entry):
+        # Preserve the durable intent and allow one reconciliation on the next poll.
+        if (entry.reason or "").startswith("retry:"):
+            return self._block(db, entry, "retry_exhausted")
+        waiting = self._save(db, replace(entry, reason="retry:" + (entry.reason or "")))
+        return replace(waiting, phase="blocked", reason="retry_pending").result()
+
     def _rollback(self, db, entry):
         adapter = self.adapter
         try:
@@ -306,6 +315,8 @@ class Transaction:
                     raise RuntimeError("unexpected running release")
             else:
                 self._verify(entry.current)
+        except OSError:
+            return self._retry_recovery(db, entry)
         except Exception:
             return self._block(db, entry, "rollback")
         returning = self._save(db, replace(entry, phase="returning"))
@@ -364,11 +375,14 @@ class Transaction:
                 if adapter.current() != target:
                     adapter.switch(target)
                 self._verify(target)
+        except OSError:
+            return self._retry_recovery(db, entry)
         except Exception:
             return self._block(db, entry, "code_rollback")
         if pending:
-            waiting = self._save(db, replace(entry, reason="stop_pending"))
-            return replace(waiting, phase="blocked").result()
+            if not (entry.reason or "").startswith("retry:"):
+                self._save(db, replace(entry, reason="stop_pending"))
+            return replace(entry, phase="blocked", reason="stop_pending").result()
         previous = entry.current
         if not manual:
             previous, = db.execute("""
@@ -379,8 +393,13 @@ class Transaction:
 
     def _finish(self, db, entry):
         adapter = self.adapter
+        resuming = entry.phase in {"returning", "restarting"}
         try:
             matches = adapter.current() == entry.current
+        except OSError:
+            if resuming:
+                return self._retry_recovery(db, entry)
+            matches = False
         except Exception:
             matches = False
         if not matches:
@@ -394,11 +413,19 @@ class Transaction:
                 if not active and (adapter.current() != entry.current
                                    or not _confirmed(adapter.startable(entry.current))):
                     raise RuntimeError("launch state uncertain")
+            except OSError:
+                if resuming:
+                    return self._retry_recovery(db, entry)
+                return self._block(db, entry, "uncertain_start")
             except Exception:
                 return self._block(db, entry, "uncertain_start")
             if not active:
                 try:
                     adapter.start()
+                except OSError:
+                    if resuming:
+                        return self._retry_recovery(db, entry)
+                    return self._launch_failed(db, entry)
                 except Exception:
                     return self._launch_failed(db, entry)
         try:
@@ -411,8 +438,14 @@ class Transaction:
                     raise RuntimeError("service changed during health check")
             else:
                 self._verify(entry.current)
+        except OSError:
+            if resuming and entry.release != entry.current:
+                return self._retry_recovery(db, entry)
+            return self._launch_failed(db, entry)
         except Exception:
             return self._launch_failed(db, entry)
+        if (entry.reason or "").startswith("retry:"):
+            entry = replace(entry, reason=entry.reason.removeprefix("retry:") or None)
         status = "deployed" if entry.phase in {"admitted", "starting"} else "rolled_back"
         if entry.release == entry.current and entry.reason in {
             "busy", "incompatible", "manual_failed", "interrupted"
@@ -435,7 +468,7 @@ class Transaction:
         return self._hold(blocked)
 
     def _hold(self, entry):
-        if entry.reason in {"unexpected_current", "uncertain_start", "manual_source"}:
+        if entry.reason in {"unexpected_current", "uncertain_start", "manual_source", "retry_exhausted"}:
             return entry.result()
         try:
             if _confirmed(self.adapter.running()):

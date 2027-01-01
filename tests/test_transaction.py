@@ -318,10 +318,12 @@ class TransactionTests(unittest.TestCase):
     def test_failed_restore_blocks(self):
         self.app.failures.update(apply=OSError(), restore=OSError())
         self.assertEqual(self.deploy().status, "blocked")
+        self.app.failures["restore"] = OSError()
+        self.assertEqual(self.recover().reason, "retry_exhausted")
         self.assertEqual(self.recover().status, "blocked")
         self.assertIsNone(self.tx.allowed_release())
         self.assertFalse(self.app.active)
-        self.assertEqual(self.app.calls.count("restore"), 1)
+        self.assertEqual(self.app.calls.count("restore"), 2)
 
     def test_blocked_stop_retries_without_restarting(self):
         def unhealthy(release):
@@ -563,6 +565,159 @@ class TransactionTests(unittest.TestCase):
             self.assertEqual(self.app.calls.count("start"), 1)
             self.assertEqual(self.app.calls.count("switch"), int(committed))
             self.assertTrue(self.app.active)
+
+    def test_resume_io_failure_rechecks_before_start(self):
+        for method in ("current", "running", "startable", "start"):
+            for compatible in (True, False):
+                with self.subTest(method=method, compatible=compatible):
+                    self.reset(initial=FIRST)
+                    self.deploy(SECOND)
+                    self.app.compatibility = compatible
+                    self.app.calls.clear()
+                    original = getattr(self.app, method)
+                    save = self.tx._save
+
+                    def fail_once(*args):
+                        setattr(self.app, method, original)
+                        raise TimeoutError()
+
+                    def inject(db, entry):
+                        saved = save(db, entry)
+                        if entry.phase == "returning" and entry.reason in (None, "incompatible"):
+                            setattr(self.app, method, fail_once)
+                        return saved
+
+                    with patch.object(self.tx, "_save", inject):
+                        result = self.tx.rollback(SECOND)
+                    self.assertEqual((result.status, result.reason), ("blocked", "retry_pending"))
+                    self.assertFalse(self.app.active)
+                    self.assertEqual(self.recover().status, "rolled_back" if compatible else "deferred")
+                    self.assertEqual(self.recover().status, "idle")
+                    self.assertEqual(self.app.current(), FIRST if compatible else SECOND)
+                    self.assertTrue(self.app.active)
+                    self.assertEqual(self.app.calls.count("start"), 1)
+
+    def test_resume_retry_rejects_unknown_state(self):
+        for state in ("pointer", "running", "startable", "timeout"):
+            self.reset(initial=FIRST)
+            self.deploy(SECOND)
+            self.app.compatibility = True
+            self.app.calls.clear()
+            self.app.startable = lambda release: self.app.step("startable")
+            self.app.failures["startable"] = TimeoutError()
+            self.assertEqual(self.tx.rollback(SECOND).reason, "retry_pending")
+            if state == "pointer":
+                self.app.pointer.write_text("foreign")
+            elif state == "running":
+                self.app.running = lambda: None
+            elif state == "startable":
+                self.app.startable = lambda release: False
+            else:
+                self.app.failures["startable"] = TimeoutError()
+            for _ in range(2):
+                self.assertEqual(self.recover().status, "blocked")
+            self.assertNotIn("start", self.app.calls)
+            self.assertIsNone(self.tx.allowed_release())
+
+    def test_rollback_effect_boundaries(self):
+        for manual in (True, False):
+            operations = ("switch", "verify", "start", "healthy")
+            if not manual:
+                operations += ("stop", "compatible")
+            for operation in operations:
+                for after in (False, True):
+                    for failure in (OSError, TimeoutError, Interrupted):
+                        with self.subTest(manual=manual, operation=operation, after=after, failure=failure):
+                            self.reset(initial=FIRST)
+                            self.deploy(SECOND)
+                            self.app.compatibility = True
+                            self.app.calls.clear()
+                            original = getattr(self.app, operation)
+                            calls = []
+
+                            def fault(*args):
+                                calls.append(args)
+                                if len(calls) == 1:
+                                    if after:
+                                        original(*args)
+                                    raise failure()
+                                return original(*args)
+
+                            if manual:
+                                setattr(self.app, operation, fault)
+                            else:
+                                def unhealthy(target):
+                                    setattr(self.app, "healthy", lambda release: True)
+                                    setattr(self.app, operation, fault)
+                                    return False
+
+                                self.app.healthy = unhealthy
+
+                            def run():
+                                return self.tx.rollback(SECOND) if manual else self.deploy(release("c"))
+
+                            if failure is Interrupted:
+                                with self.assertRaises(Interrupted):
+                                    run()
+                            else:
+                                self.assertEqual(run().status, "blocked")
+                            self.assertEqual(self.recover().status, "rolled_back")
+                            self.assertEqual(self.recover().status, "idle")
+                            self.assertEqual(self.app.current(), FIRST if manual else SECOND)
+                            self.assertTrue(self.app.active)
+                            self.assertNotIn("restore", self.app.calls)
+                            if operation in ("switch", "start"):
+                                self.assertEqual(len(calls), 1 if after else 2)
+
+    def test_snapshot_rollback_effect_boundaries(self):
+        for operation in ("restore", "switch", "verify", "start", "healthy"):
+            for after in (False, True):
+                for failure in (OSError, Interrupted):
+                    self.reset()
+                    self.app.failures["apply"] = OSError()
+                    original = getattr(self.app, operation)
+                    calls = []
+
+                    def fault(*args):
+                        calls.append(args)
+                        if len(calls) == 1:
+                            if after:
+                                original(*args)
+                            raise failure()
+                        return original(*args)
+
+                    setattr(self.app, operation, fault)
+                    if failure is Interrupted:
+                        with self.assertRaises(Interrupted):
+                            self.deploy()
+                    else:
+                        self.assertEqual(self.deploy().status, "blocked")
+                    self.assertEqual(self.recover().status, "rolled_back")
+                    self.assertEqual(self.recover().status, "idle")
+                    self.assertEqual(self.app.data.read_text(), "original+new")
+                    self.assertTrue(self.app.active)
+                    self.assertEqual(self.app.calls.count("start"), 1)
+
+    def test_manual_switch_retry_exhaustion_and_pointer_drift(self):
+        for drift in (False, True):
+            self.reset(initial=FIRST)
+            self.deploy(SECOND)
+            self.app.compatibility = True
+            self.app.calls.clear()
+
+            def fail(target):
+                self.app.calls.append("switch")
+                raise OSError()
+
+            self.app.switch = fail
+            self.assertEqual(self.tx.rollback(SECOND).status, "blocked")
+            if drift:
+                self.app.pointer.write_text("foreign")
+            for _ in range(2):
+                self.assertEqual(self.recover().status, "blocked")
+            self.assertEqual(self.app.calls.count("switch"), 1 if drift else 2)
+            self.assertIsNone(self.tx.allowed_release())
+            self.assertFalse(self.app.active)
 
     def test_emergency_preserves_previous_success(self):
         self.reset(initial=FIRST)

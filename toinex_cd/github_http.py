@@ -89,6 +89,17 @@ def _json(raw: bytes) -> dict | list:
     return data
 
 
+def _retry_deadline(value: str, now: float) -> float:
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return now + int(value)
+    if len(value) > 128:
+        raise ValueError("Invalid retry interval")
+    date = parsedate_to_datetime(value)
+    if date.tzinfo is None:
+        raise ValueError("Missing retry timezone")
+    return date.timestamp()
+
+
 def _copy(response: HTTPResponse, target: BinaryIO, size: int) -> None:
     length = response.getheader("Content-Length")
     if length is not None and (not re.fullmatch(r"[0-9]+", length) or int(length) != size):
@@ -177,6 +188,7 @@ class GitHubHTTP:
         self, path: str, *, fresh: bool = False, target: BinaryIO | None = None, size: int = 0,
     ) -> dict | list | None:
         refreshed = False
+        wait_budget = _MAX_WAIT
         for attempt in range(_ATTEMPTS):
             if self._clock() < self._blocked_until:
                 raise ValueError("Rate limit active")
@@ -201,12 +213,14 @@ class GitHubHTTP:
                             raise ValueError("Authorization rejected")
                         refreshed = True
                         continue
-                    self._check_status(response, attempt)
+                    redirect_delay = self._check_status(response, attempt)
                     if target is None:
                         return self._read_json(path, response, cached, fresh)
                     if response.status != 302:
                         raise ValueError("Expected artifact redirect")
                     host, location = _redirect(response.getheader("Location"))
+                if redirect_delay:
+                    wait_budget = self._wait(redirect_delay, wait_budget)
                 with self._transport(host, location, {}, 30) as response:
                     self._check_status(response, attempt)
                     if response.status != 200:
@@ -221,37 +235,55 @@ class GitHubHTTP:
                 if attempt == _ATTEMPTS - 1:
                     raise
                 delay = max(2**attempt + self._jitter(), self._blocked_until - self._clock())
-                if delay > _MAX_WAIT:
-                    raise ValueError("Retry budget exceeded")
-                self._sleep(delay)
+                wait_budget = self._wait(delay, wait_budget)
         raise ValueError("Request attempts exhausted")
 
-    def _check_status(self, response: HTTPResponse, attempt: int) -> None:
+    def _wait(self, delay: float, budget: float) -> float:
+        if delay > budget:
+            raise ValueError("Wait budget exceeded")
+        self._sleep(delay)
+        return budget - delay
+
+    def _check_status(self, response: HTTPResponse, attempt: int) -> float:
         status = response.status
         retry_after = response.getheader("Retry-After")
-        exhausted = response.getheader("X-RateLimit-Remaining") == "0"
+        remaining = response.getheader("X-RateLimit-Remaining")
+        invalid = remaining is not None and not re.fullmatch(r"[0-9]{1,10}", remaining)
+        exhausted = remaining is not None and not invalid and int(remaining) == 0
         transient = status in (403, 429, 500, 502, 503, 504)
-        if not transient and not exhausted:
-            return
-        if status == 403 and not exhausted and retry_after is None:
+        if not transient and not exhausted and not invalid and status != 302:
+            return 0
+        if status == 403 and not exhausted and not invalid and retry_after is None:
             if b"secondary rate limit" not in response.read(4096).lower():
                 raise ValueError("Access denied")
         now = self._clock()
         until = now
-        if transient and retry_after is not None:
-            if re.fullmatch(r"[0-9]+", retry_after):
-                until = now + int(retry_after)
-            else:
-                until = parsedate_to_datetime(retry_after).timestamp()
-        if exhausted:
+        if retry_after is not None:
+            try:
+                until = _retry_deadline(retry_after, now)
+            except (ValueError, OverflowError, OSError):
+                invalid = True
+        # A redirect's Retry-After applies to the storage request, independently
+        # of the reset time for the authenticated API.
+        redirect_delay = max(0, until - now) if status == 302 else 0
+        if exhausted or invalid:
             reset = response.getheader("X-RateLimit-Reset")
-            until = max(until, int(reset) + 1 if reset else now + 60)
+            if reset is not None and re.fullmatch(r"[0-9]{1,10}", reset):
+                until = max(until, int(reset) + 1)
+            else:
+                if reset is not None:
+                    invalid = True
+                if until <= now:
+                    until = now + 60
         elif status in (403, 429) and retry_after is None:
             until = now + 60 * 2**attempt
         # A storage response can extend the API cooldown but cannot shorten it.
         self._blocked_until = max(self._blocked_until, until)
+        if invalid:
+            raise ValueError("Invalid rate limit headers")
         if transient:
             raise _Retry
+        return redirect_delay
 
     def _read_json(
         self, path: str, response: HTTPResponse, cached: tuple[str, bytes] | None, fresh: bool,
