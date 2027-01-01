@@ -1,0 +1,46 @@
+"""Command line for operator checks and isolated CI packaging."""
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__, bundle
+from .profile import Profile
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="toinex-cd")
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(required=True, dest="command")
+    for action in ("check", "build", "verify"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("profile", type=Path)
+        if action != "check":
+            cmd.add_argument("directory", type=Path)
+            cmd.add_argument("--sha", required=True)
+            cmd.add_argument("--run-id", type=int, required=True)
+            cmd.add_argument("--attempt", type=int, required=True)
+        if action == "verify":
+            cmd.add_argument("--archive", type=Path, required=True)
+            cmd.add_argument("--digest", required=True)
+    args = parser.parse_args(argv)
+    try:
+        profile = Profile.load(args.profile)
+        if args.command == "check":
+            print(f"{profile.project} {profile.os} {profile.controller} "
+                  f"STG={profile.staging or 'disabled'} PROD={profile.production}")
+            return 0
+        meta = profile.manifest(args.sha, args.run_id, args.attempt)
+        if args.command == "build":
+            bundle.build(args.directory, meta)
+        else:
+            bundle.verify_extract(args.archive, args.directory, args.digest, meta)
+        print(f"{profile.project}-{profile.os}-{args.sha}-{args.run_id}-{args.attempt}")
+        return 0
+    except (ValueError, OSError, RecursionError) as error:
+        print(f"{args.command} failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
