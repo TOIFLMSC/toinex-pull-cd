@@ -10,6 +10,10 @@
 *.db
 *.log
 *.age
+*.agekey
+identity.txt
+offline-identity.txt
+rclone.conf
 *.zip
 *.whl
 *.egg-info/

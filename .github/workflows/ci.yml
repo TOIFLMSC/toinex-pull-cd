@@ -33,5 +33,7 @@ jobs:
         run: toinex-cd --version
       - name: Run isolated tests
         run: python -B -m unittest discover -s tests -v
+      - name: Verify encrypted recovery with pinned tools and local storage
+        run: python -I -B .github/verify_recovery.py
       - name: Check sample profile
         run: toinex-cd check examples/profile.json

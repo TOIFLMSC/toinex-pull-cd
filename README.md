@@ -36,6 +36,7 @@ The default is a single check. Exit status zero means `verified` or `unchanged`.
 - [Build and verify a package](docs/bundle.md) describes the ZIP format, file limits and integrity checks.
 - [Authenticate with a GitHub App](docs/github-app.md) and [fetch a private artifact](docs/github-http.md) describe token scope and transport.
 - [Transaction adapter](docs/transaction.md) explains recovery, controlled startup and offline rollback.
+- [Encrypted snapshots](docs/backup.md) and [storage and recovery](docs/backup-store.md) cover sealing, read-back and isolated restore drills.
 
 ## Design goals
 
