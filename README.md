@@ -17,6 +17,19 @@ python -m pip wheel --no-deps -w dist .
 
 The example explicitly disables staging and uses placeholder identifiers and digests. The check validates the local profile only. The [CI workflow](.github/workflows/ci.yml) builds a wheel and exercises the CLI on Ubuntu and Windows.
 
+## Observe an installation
+
+Use [shadow mode](docs/shadow.md) to verify production artifacts without running the package or changing the application. Install the GitHub extra with `python -m pip install ".[github]"`. Supply an operator-approved profile and a dedicated empty state directory. Keep the profile and key outside that directory. Never share it with deployment transactions.
+
+```sh
+toinex-cd shadow /etc/controller/profile.json --state /var/lib/controller/shadow \
+  --client-id Iv1.example --installation-id 456 --key-file /etc/controller/key.pem
+```
+
+Run as a dedicated controller account. Restrict the state directory and key to that account. On POSIX use modes 0700 and 0600 respectively. On Windows provision and verify restrictive ACLs before use. The controller reads the file again when signing a new token. Restart the observer after changing its profile.
+
+The default is a single check. Exit status zero means `verified` or `unchanged`. A failed or busy check returns one. Add `--watch` to wait 120 seconds plus up to six seconds of jitter after each check. Consecutive outages increase that delay to at most 960 seconds plus jitter. Output is one JSON record per check. A successful observation never authorizes deployment.
+
 ## Contracts
 
 - [Profile and artifact selection](docs/selection.md) covers the trust boundary and conditions for accepting a push.
