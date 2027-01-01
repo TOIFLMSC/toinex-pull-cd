@@ -12,6 +12,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="toinex-cd")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(required=True, dest="command")
+    shadow = commands.add_parser("shadow", help="Verify production artifacts without installation")
+    shadow.add_argument("profile", type=Path)
+    shadow.add_argument("--state", type=Path, required=True)
+    shadow.add_argument("--key-file", type=Path, required=True)
+    shadow.add_argument("--client-id", required=True)
+    shadow.add_argument("--installation-id", type=int, required=True)
+    shadow.add_argument("--watch", action="store_true", help="Repeat checks until interrupted")
     for action in ("check", "build", "verify"):
         cmd = commands.add_parser(action)
         cmd.add_argument("profile", type=Path)
@@ -26,6 +33,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         profile = Profile.load(args.profile)
+        if args.command == "shadow":
+            from .watch import run
+            return run(args, profile)
         if args.command == "check":
             print(f"{profile.project} {profile.os} {profile.controller} "
                   f"STG={profile.staging or 'disabled'} PROD={profile.production}")
