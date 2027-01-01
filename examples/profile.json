@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "project": "sample-api",
+  "controller": "1.0.0",
+  "repository": "example/sample-api",
+  "repository_id": 123,
+  "branch": "main",
+  "workflow": ".github/workflows/release.yml",
+  "workflow_id": 456,
+  "workflow_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "required_jobs": [
+    "verify",
+    "publish"
+  ],
+  "os": "linux",
+  "dependencies": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "adapter": "systemd-api",
+  "staging": null,
+  "production": "sample-prod",
+  "poll_seconds": 120
+}

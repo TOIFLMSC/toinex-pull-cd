@@ -1,0 +1,37 @@
+name: Controller CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Build and install controller
+        run: |
+          python -m pip wheel --no-deps -w dist .
+          python -m pip install --only-binary=:all: --find-links=dist --no-index toinex-pull-cd
+          python -m pip install --only-binary=:all: cryptography jsonschema
+          python -m pip check
+      - name: Verify installed entry point outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: toinex-cd --version
+      - name: Run isolated tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Check sample profile
+        run: toinex-cd check examples/profile.json

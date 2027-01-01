@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toinex-pull-cd"
+dynamic = ["version"]
+requires-python = ">=3.12"
+description = "Pull-based deployment from GitHub Actions on Linux and Windows"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.optional-dependencies]
+github = ["cryptography>=44"]
+test = ["cryptography>=44", "jsonschema>=4.22"]
+
+[project.scripts]
+toinex-cd = "toinex_cd.__main__:main"
+
+[tool.setuptools]
+packages = ["toinex_cd"]
+
+[tool.setuptools.dynamic]
+version = {attr = "toinex_cd.__version__"}

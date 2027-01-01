@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Toinex deployment profile",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "project": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+    },
+    "controller": {
+      "const": "1.0.0"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$"
+    },
+    "repository_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "branch": {
+      "const": "main"
+    },
+    "workflow": {
+      "type": "string",
+      "pattern": "^\\.github/workflows/[a-zA-Z0-9_-]+\\.ya?ml$"
+    },
+    "workflow_id": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "workflow_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "required_jobs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_. ()/-]*$"
+      }
+    },
+    "os": {
+      "enum": [
+        "linux",
+        "windows"
+      ]
+    },
+    "dependencies": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "adapter": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+    },
+    "staging": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+    },
+    "production": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)*$"
+    },
+    "poll_seconds": {
+      "const": 120
+    }
+  },
+  "required": [
+    "schema",
+    "project",
+    "controller",
+    "repository",
+    "repository_id",
+    "branch",
+    "workflow",
+    "workflow_id",
+    "workflow_digest",
+    "required_jobs",
+    "os",
+    "dependencies",
+    "adapter",
+    "staging",
+    "production",
+    "poll_seconds"
+  ]
+}
