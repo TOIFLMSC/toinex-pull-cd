@@ -12,6 +12,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="toinex-cd")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(required=True, dest="command")
+    rule = commands.add_parser("decision", help="Print a production decision without applying it")
+    rule.add_argument("profile", type=Path)
+    rule.add_argument("--mode", choices=("paused", "exact", "automatic"), required=True)
+    rule.add_argument("--release")
     shadow = commands.add_parser("shadow", help="Verify production artifacts without installation")
     shadow.add_argument("profile", type=Path)
     shadow.add_argument("--state", type=Path, required=True)
@@ -33,6 +37,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         profile = Profile.load(args.profile)
+        if args.command == "decision":
+            from .admission import decision
+            sys.stdout.write(decision(profile, args.mode, args.release).decode("ascii"))
+            return 0
         if args.command == "shadow":
             from .watch import run
             return run(args, profile)
