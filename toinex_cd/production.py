@@ -1,6 +1,7 @@
 """Identify a production artifact. All remote inputs are untrusted until checked."""
 
 import base64
+from collections.abc import Callable
 import hashlib
 import re
 from dataclasses import dataclass
@@ -13,6 +14,10 @@ from .profile import DIGEST, Profile
 
 class Rejected(ValueError):
     """No unambiguous, eligible production package."""
+
+
+class PackageRejected(Rejected):
+    """The downloaded package failed local verification."""
 
 
 def require(condition, reason):
@@ -184,8 +189,14 @@ class Production:
     def recheck(self, candidate: Candidate, release: str) -> bool:
         return release == candidate.release and self.resolve(fresh=True) == candidate
 
-    def stage(self, candidate: Candidate, archive: Path, destination: Path):
+    def stage(self, candidate: Candidate, archive: Path, destination: Path, *,
+              before_download: Callable[[Candidate], bool] | None = None):
         require(self.recheck(candidate, candidate.release), "stale candidate")
+        if before_download is not None:
+            require(before_download(candidate) is True, "download not authorized")
         self.http.download(self.profile.repository, candidate.artifact_id, archive, candidate.size)
         require(archive.stat().st_size == candidate.size, "download size mismatch")
-        return bundle.verify_extract(archive, destination, candidate.digest, candidate.metadata())
+        try:
+            return bundle.verify_extract(archive, destination, candidate.digest, candidate.metadata())
+        except ValueError:
+            raise PackageRejected("package verification failed") from None

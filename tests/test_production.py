@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock
 import zipfile
 
 from toinex_cd import bundle
@@ -152,6 +153,20 @@ class ProductionTests(unittest.TestCase):
         self.http.get = rerun
         with self.assertRaises(Rejected):
             self.source.recheck(candidate, candidate.release)
+
+    def test_stage_calls_local_gate_after_fresh_check_and_before_download(self):
+        candidate = self.source.resolve()
+        self.http.download = Mock()
+        self.http.calls.clear()
+        gate = Mock(return_value=False)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with self.assertRaises(Rejected):
+                self.source.stage(candidate, root / "app.zip", root / "verified", before_download=gate)
+        self.assertTrue(self.http.calls)
+        self.assertTrue(all(fresh for _, fresh in self.http.calls))
+        gate.assert_called_once_with(candidate)
+        self.http.download.assert_not_called()
 
     def test_stage_uses_verified_package(self):
         with tempfile.TemporaryDirectory() as temp:
