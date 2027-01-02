@@ -3,11 +3,18 @@
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
+from enum import Enum
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+import threading
 from typing import Protocol
+
+
+class StopOutcome(Enum):
+    RESUME_CURRENT = "resume_current"
 
 
 class StopUncertain(RuntimeError):
@@ -38,7 +45,7 @@ class Adapter(Protocol):
     def probe_ready(self, release: str) -> bool: ...
     def stop_probe(self, release: str) -> bool: ...
     def compatible(self, release: str) -> bool: ...
-    def stop(self) -> bool: ...
+    def stop(self) -> bool | StopOutcome: ...
     def snapshot(self, release: str) -> None: ...
     def migrate(self, release: str) -> None: ...
     def verify_candidate(self, release: str) -> None: ...
@@ -66,7 +73,7 @@ _PHASES = _ALLOWED | {"stopping", "stop_check", "stop_intent", "preparing", "swi
 
 
 @contextmanager
-def transaction_lock(root: Path) -> Iterator[None]:
+def _locked_file(root: Path):
     """Exclusive, nonblocking, released by the OS even on process exit."""
     with (root / "transaction.lock").open("a+b") as handle:
         if os.name == "nt":
@@ -83,7 +90,32 @@ def transaction_lock(root: Path) -> Iterator[None]:
             import fcntl
 
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield handle
+
+
+@contextmanager
+def transaction_lock(root: Path) -> Iterator[None]:
+    with _locked_file(root):
         yield
+
+
+class TransactionLease:
+    """Process-local proof of a live controller cycle, without a public handle."""
+
+    __slots__ = ("__owner", "__check")
+
+    def __init__(self, owner: "Transaction", check: Callable[[Path], None]):
+        self.__owner = owner
+        self.__check = check
+
+    def _owned_by(self, transaction: "Transaction") -> bool:
+        return self.__owner is transaction
+
+    def __reduce__(self):
+        raise TypeError("transaction leases cannot be transferred")
+
+    def assert_held(self, root: Path) -> None:
+        self.__check(root)
 
 
 @dataclass(frozen=True)
@@ -121,6 +153,55 @@ class Transaction:
         self.root = Path(root).resolve()
         self.adapter = adapter
         self.path = self.root / "transaction.sqlite3"
+        self._lease: TransactionLease | None = None
+
+    def current_lease(self) -> TransactionLease:
+        lease = self._lease
+        if lease is None or not lease._owned_by(self):
+            raise RuntimeError("no active transaction")
+        lease.assert_held(self.root)
+        return lease
+
+    @contextmanager
+    def _locked_cycle(self):
+        root = self.root
+        path = root / "transaction.lock"
+        with _locked_file(root) as handle:
+            owner = (os.getpid(), threading.current_thread())
+            identity = os.fstat(handle.fileno())
+
+            def check(expected):
+                if (self._lease is not lease or owner != (os.getpid(), threading.current_thread())
+                        or self.root != root or Path(expected).absolute() != root or handle.closed):
+                    raise RuntimeError("invalid transaction lease")
+                try:
+                    current = path.stat(follow_symlinks=False)
+                    opened = os.fstat(handle.fileno())
+                    if (root.resolve(strict=True) != root or not identity.st_ino
+                            or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+                            or not os.path.samestat(identity, opened)
+                            or not os.path.samestat(identity, current)):
+                        self._lease = None
+                        raise RuntimeError("transaction lock changed")
+                except (OSError, ValueError) as exc:
+                    self._lease = None
+                    raise RuntimeError("transaction lock unavailable") from exc
+
+            lease = TransactionLease(self, check)
+            self._lease = lease
+            try:
+                lease.assert_held(root)
+                yield
+                self.current_lease()
+            finally:
+                self._lease = None
+
+    def _call(self, operation, *args):
+        self.current_lease()
+        result = operation(*args)
+        # An adapter may have caught the exception that revoked the lease.
+        self.current_lease()
+        return result
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=5)
@@ -170,6 +251,7 @@ class Transaction:
         return entry
 
     def _save(self, db: sqlite3.Connection, entry: _Entry) -> _Entry:
+        self.current_lease()
         phase = entry.stored_phase()
         with db:
             cursor = db.execute("""
@@ -210,7 +292,7 @@ class Transaction:
         return self._cycle(expected_current=expected_current)
 
     def _cycle(self, release=None, fetch=None, recheck=None, expected_current=None) -> Result:
-        with transaction_lock(self.root), closing(self._connect()) as db:
+        with self._locked_cycle(), closing(self._connect()) as db:
             db.execute("PRAGMA synchronous=FULL")
             entry = self._read(db)
             if entry.launching:
@@ -235,9 +317,10 @@ class Transaction:
                 if entry.current != expected_current or not entry.previous:
                     return Result("deferred", expected_current, entry.current, entry.previous,
                                   "rollback_unavailable")
-                if not _confirmed(self.adapter.can_stop()):
+                if not _confirmed(self._call(self.adapter.can_stop)):
                     return Result("deferred", expected_current, entry.current, entry.previous, "busy")
-                running = _confirmed(self.adapter.running())
+                running = _confirmed(self._call(self.adapter.running))
+                self.current_lease()
                 with db:
                     db.execute("""
                         INSERT INTO attempts (release, current, previous, running, phase)
@@ -247,13 +330,14 @@ class Transaction:
                 return self._manual(db, self._read(db))
             if release is None:
                 return Result("idle", None, entry.current, entry.previous)
-            if self.adapter.current() != entry.current:
+            if self._call(self.adapter.current) != entry.current:
                 return self._pointer_changed(db, entry, release)
             if self._seen(db, entry, release):
                 return Result("duplicate", release, entry.current, entry.previous)
             return self._deploy(db, entry, release, fetch, recheck)
 
     def _pointer_changed(self, db, entry, release):
+        self.current_lease()
         with db:
             db.execute("""
                 INSERT INTO attempts (release, current, previous, running, phase, reason)
@@ -270,25 +354,26 @@ class Transaction:
     def _deploy(self, db, prior, release, fetch, recheck):
         adapter = self.adapter
         deferred = Result("deferred", release, prior.current, prior.previous, "busy")
-        safe = _confirmed(adapter.can_stop())
-        if adapter.current() != prior.current:
+        safe = _confirmed(self._call(adapter.can_stop))
+        if self._call(adapter.current) != prior.current:
             return self._pointer_changed(db, prior, release)
         if not safe:
             return deferred
-        package = Path(fetch())
-        adapter.prepare(release, package)
-        if not _confirmed(adapter.can_stop()):
+        package = Path(self._call(fetch))
+        self._call(adapter.prepare, release, package)
+        if not _confirmed(self._call(adapter.can_stop)):
             return deferred
         try:
-            if not _confirmed(recheck(release)):
+            if not _confirmed(self._call(recheck, release)):
                 return replace(deferred, reason="stale")
         except Exception:
             return replace(deferred, reason="recheck")
-        running = _confirmed(adapter.running())
-        current = adapter.current()
+        running = _confirmed(self._call(adapter.running))
+        current = self._call(adapter.current)
         phase = "stop_check" if running and self.single_use_stop else "stopping"
         entry = _Entry(release, prior.current, prior.previous, running, phase,
                        single_use=self.single_use_stop)
+        self.current_lease()
         with db:
             db.execute("""
                 INSERT INTO attempts (sha, release, current, previous, running, phase)
@@ -302,7 +387,7 @@ class Transaction:
                 entry, stopped = self._stop(db, entry)
                 refused = not stopped
             if refused:
-                if not entry.single_use and not (_confirmed(adapter.running()) and self._owns(prior.current)):
+                if not entry.single_use and not (_confirmed(self._call(adapter.running)) and self._owns(prior.current)):
                     raise RuntimeError("inconsistent stop")
             else:
                 self._require_stopped()
@@ -313,9 +398,12 @@ class Transaction:
         except StopUncertain:
             return self._stop_uncertain(db, entry)
         except Exception as exc:
-            return self._rollback(db, replace(entry, reason="stopping"), exc)
+            return self._rollback(db, replace(entry, reason=entry.reason or "stopping"), exc)
 
+        if running and stopped is StopOutcome.RESUME_CURRENT:
+            return self._resume_current(db, entry)
         if refused:
+            self.current_lease()
             with db:
                 db.execute("DELETE FROM attempts WHERE sha=?", (release[:40],))
             return deferred
@@ -323,13 +411,13 @@ class Transaction:
         entry = self._save(db, replace(entry, phase="preparing"))
         try:
             self._require_stopped()
-            adapter.snapshot(release)
+            self._call(adapter.snapshot, release)
             self._require_stopped()
-            adapter.migrate(release)
+            self._call(adapter.migrate, release)
             self._require_stopped()
-            adapter.verify_candidate(release)
+            self._call(adapter.verify_candidate, release)
             self._require_stopped()
-            if not _confirmed(recheck(release)):
+            if not _confirmed(self._call(recheck, release)):
                 raise RuntimeError("stale release")
             self._require_stopped()
         except Exception as exc:
@@ -338,9 +426,9 @@ class Transaction:
         entry = self._save(db, replace(entry, phase="switching"))
         try:
             self._require_stopped()
-            adapter.apply(release)
+            self._call(adapter.apply, release)
             self._require_stopped()
-            adapter.switch(release)
+            self._call(adapter.switch, release)
             self._verify(release)
         except Exception as exc:
             return self._rollback(db, replace(entry, reason="switching"), exc)
@@ -350,7 +438,7 @@ class Transaction:
             if running:
                 self._probe(release)
             self._require_stopped()
-            if adapter.current() != release or not _confirmed(recheck(release)):
+            if self._call(adapter.current) != release or not _confirmed(self._call(recheck, release)):
                 raise RuntimeError("stale release")
             self._require_stopped()
         except Exception as exc:
@@ -374,11 +462,17 @@ class Transaction:
             except Exception as exc:
                 raise _StopJournalError("stop journal write failed") from exc
         try:
-            stopped = _confirmed(self.adapter.stop())
+            outcome = self._call(self.adapter.stop)
+            if outcome is StopOutcome.RESUME_CURRENT:
+                if not entry.single_use:
+                    raise StopUncertain("resume requires single-use stop")
+                self._require_stopped()
+                return replace(entry, stop_used=True, reason="resume_current"), outcome
+            stopped = _confirmed(outcome)
             if entry.single_use:
                 if stopped:
                     self._require_stopped()
-                elif not _confirmed(self.adapter.running()) or not self._owns(entry.current):
+                elif not _confirmed(self._call(self.adapter.running)) or not self._owns(entry.current):
                     raise StopUncertain("refusal not confirmed")
             if stopped and entry.single_use:
                 entry = replace(entry, stop_used=True)
@@ -390,31 +484,39 @@ class Transaction:
                 raise StopUncertain("stop not confirmed") from exc
             raise
 
+    def _resume_current(self, db, entry):
+        try:
+            self._verify(entry.current)
+        except Exception:
+            return self._block(db, entry, "resume_unverified")
+        returning = replace(entry, phase="returning")
+        return self._finish(db, self._save(db, returning))
+
     def _stop_uncertain(self, db, entry):
         return self._save(db, replace(entry, phase="blocked", reason="stop_uncertain")).result()
 
     def _probe(self, release):
-        self.adapter.start_probe(release)
+        self._call(self.adapter.start_probe, release)
         self._require_stopped()
-        if not _confirmed(self.adapter.probe_ready(release)):
+        if not _confirmed(self._call(self.adapter.probe_ready, release)):
             raise RuntimeError("probe failed")
         self._require_stopped()
-        if not _confirmed(self.adapter.stop_probe(release)):
+        if not _confirmed(self._call(self.adapter.stop_probe, release)):
             raise RuntimeError("probe still active")
 
     def _owns(self, release):
-        return bool(release and self.adapter.current() == release
-                    and _confirmed(self.adapter.owns_process(release)))
+        return bool(release and self._call(self.adapter.current) == release
+                    and _confirmed(self._call(self.adapter.owns_process, release)))
 
     def _require_stopped(self):
-        if _confirmed(self.adapter.running()):
+        if _confirmed(self._call(self.adapter.running)):
             raise _WriterActive("writers still active")
 
     def _verify(self, release):
         self._require_stopped()
-        if self.adapter.current() != release:
+        if self._call(self.adapter.current) != release:
             raise RuntimeError("unexpected release pointer")
-        self.adapter.verify(release)
+        self._call(self.adapter.verify, release)
         self._require_stopped()
 
     def _retry_recovery(self, db, entry):
@@ -431,17 +533,17 @@ class Transaction:
         try:
             if entry.stop_used:
                 self._require_stopped()
-            if entry.phase == "probing" and entry.running and not _confirmed(adapter.stop_probe(entry.release)):
+            if entry.phase == "probing" and entry.running and not _confirmed(self._call(adapter.stop_probe, entry.release)):
                 raise RuntimeError("probe still active")
             if entry.phase in {"switching", "probing"}:
                 self._require_stopped()
-                if adapter.current() not in (entry.current, entry.release):
+                if self._call(adapter.current) not in (entry.current, entry.release):
                     raise RuntimeError("unexpected release pointer")
                 self._require_stopped()
-                adapter.restore(entry.release)
+                self._call(adapter.restore, entry.release)
                 self._require_stopped()
-                adapter.switch(entry.current)
-            if entry.phase == "stopping" and entry.running and _confirmed(adapter.running()):
+                self._call(adapter.switch, entry.current)
+            if entry.phase == "stopping" and entry.running and _confirmed(self._call(adapter.running)):
                 # The stop may have failed before touching the original process.
                 if not self._owns(entry.current):
                     raise RuntimeError("unexpected running release")
@@ -458,15 +560,17 @@ class Transaction:
         adapter = self.adapter
         reason = None
         try:
-            if adapter.current() != entry.current:
+            if self._call(adapter.current) != entry.current:
                 raise RuntimeError("unexpected release pointer")
             if entry.running:
                 entry, stopped = self._stop(db, entry)
-                if not stopped:
+                if stopped is StopOutcome.RESUME_CURRENT:
+                    reason = "resume_current"
+                elif not stopped:
                     reason = "busy"
             if reason is None:
                 self._require_stopped()
-                if not _confirmed(adapter.compatible(entry.previous)):
+                if not _confirmed(self._call(adapter.compatible, entry.previous)):
                     reason = "incompatible"
                 self._require_stopped()
         except _StopJournalError:
@@ -479,6 +583,8 @@ class Transaction:
             if entry.stop_used and isinstance(exc, _WriterActive):
                 return self._block(db, entry, "writer_reappeared")
             reason = "manual_failed"
+        if reason == "resume_current":
+            return self._resume_current(db, entry)
         if reason:
             return self._cancel_manual(db, entry, reason)
         decision = self._save(db, replace(entry, phase="manual_switch"))
@@ -486,7 +592,7 @@ class Transaction:
 
     def _cancel_manual(self, db, entry, reason):
         try:
-            if _confirmed(self.adapter.running()):
+            if _confirmed(self._call(self.adapter.running)):
                 if entry.stop_used or not entry.running or not self._owns(entry.current):
                     raise RuntimeError("unexpected process")
             else:
@@ -504,20 +610,22 @@ class Transaction:
         manual = entry.phase == "manual_switch"
         pending = False
         try:
-            if not target or adapter.current() not in (entry.current, target):
+            if not target or self._call(adapter.current) not in (entry.current, target):
                 raise RuntimeError("unexpected release pointer")
-            if not manual and _confirmed(adapter.running()):
+            if not manual and _confirmed(self._call(adapter.running)):
                 if entry.stop_used:
                     raise RuntimeError("writer reappeared after stop")
                 entry, stopped = self._stop(db, entry)
+                if stopped is StopOutcome.RESUME_CURRENT:
+                    raise RuntimeError("cannot resume an unhealthy release")
                 pending = not stopped
             if not pending:
                 self._require_stopped()
-                if not manual and not _confirmed(adapter.compatible(target)):
+                if not manual and not _confirmed(self._call(adapter.compatible, target)):
                     raise RuntimeError("incompatible live data")
-                if adapter.current() != target:
+                if self._call(adapter.current) != target:
                     self._require_stopped()
-                    adapter.switch(target)
+                    self._call(adapter.switch, target)
                 self._verify(target)
         except _StopJournalError:
             raise
@@ -549,7 +657,7 @@ class Transaction:
         resuming = entry.phase in {"returning", "restarting"}
         refused = resuming and entry.reason == "busy"
         try:
-            matches = adapter.current() == entry.current
+            matches = self._call(adapter.current) == entry.current
         except OSError:
             if resuming and not refused:
                 return self._retry_recovery(db, entry)
@@ -563,13 +671,13 @@ class Transaction:
                 phase = "starting" if entry.phase == "admitted" else "restarting"
                 entry = self._save(db, replace(entry, phase=phase))
             try:
-                active = _confirmed(adapter.running())
+                active = _confirmed(self._call(adapter.running))
                 if active and entry.stop_used:
                     raise RuntimeError("writer reappeared after stop")
                 if refused and not active:
                     raise RuntimeError("source disappeared after refusal")
-                if not active and (adapter.current() != entry.current
-                                   or not _confirmed(adapter.startable(entry.current))):
+                if not active and (self._call(adapter.current) != entry.current
+                                   or not _confirmed(self._call(adapter.startable, entry.current))):
                     raise RuntimeError("launch state uncertain")
             except OSError:
                 if resuming and not refused:
@@ -582,15 +690,15 @@ class Transaction:
                     entry = self._save(db, replace(entry, launching=True, stop_used=True))
                     try:
                         self._require_stopped()
-                        adapter.start()
-                        if not _confirmed(adapter.running()) or not self._owns(entry.current):
+                        self._call(adapter.start)
+                        if not _confirmed(self._call(adapter.running)) or not self._owns(entry.current):
                             raise RuntimeError("unconfirmed launch")
                     except Exception:
                         return self._block(db, entry, "uncertain_start")
                     entry = self._save(db, replace(entry, launching=False, stop_used=False))
                 else:
                     try:
-                        adapter.start()
+                        self._call(adapter.start)
                     except OSError:
                         if resuming:
                             return self._retry_recovery(db, entry)
@@ -599,11 +707,11 @@ class Transaction:
                         return self._launch_failed(db, entry)
         try:
             if entry.running:
-                if not _confirmed(adapter.running()) or not self._owns(entry.current):
+                if not _confirmed(self._call(adapter.running)) or not self._owns(entry.current):
                     raise RuntimeError("unexpected process")
-                if not _confirmed(adapter.healthy(entry.current)):
+                if not _confirmed(self._call(adapter.healthy, entry.current)):
                     raise RuntimeError("health check failed")
-                if not _confirmed(adapter.running()) or not self._owns(entry.current):
+                if not _confirmed(self._call(adapter.running)) or not self._owns(entry.current):
                     raise RuntimeError("service changed during health check")
             else:
                 self._verify(entry.current)
@@ -617,7 +725,7 @@ class Transaction:
             entry = replace(entry, reason=entry.reason.removeprefix("retry:") or None)
         status = "deployed" if entry.phase in {"admitted", "starting"} else "rolled_back"
         if entry.release == entry.current and entry.reason in {
-            "busy", "incompatible", "manual_failed", "interrupted"
+            "busy", "incompatible", "manual_failed", "interrupted", "resume_current"
         }:
             status = "deferred"
         return self._save(db, replace(entry, phase=status)).result()
@@ -643,7 +751,7 @@ class Transaction:
                             "retry_exhausted", "stop_uncertain", "stop_precheck", "stop_refused", "stop_confirmed"}:
             return entry.result()
         try:
-            if _confirmed(self.adapter.running()):
+            if _confirmed(self._call(self.adapter.running)):
                 if not entry.single_use and not self._owns(entry.current):
                     return replace(entry, reason="unexpected_process").result()
                 entry, stopped = self._stop(db, entry)

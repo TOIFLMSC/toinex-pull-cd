@@ -1,6 +1,10 @@
 """Local failure injection with a file-backed installation and no external effects."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import os
+import pickle
 import sqlite3
 import subprocess
 import sys
@@ -8,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from toinex_cd.transaction import StopUncertain, Transaction, transaction_lock
+from toinex_cd.transaction import StopOutcome, StopUncertain, Transaction, transaction_lock
 
 
 def release(letter):
@@ -145,7 +149,7 @@ class TransactionTests(unittest.TestCase):
     def reset(self, *, running=True, initial="initial"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.app = Installation(self.root)
         self.app.active = running
         self.app.pointer.write_text(initial)
@@ -157,6 +161,277 @@ class TransactionTests(unittest.TestCase):
 
     def recover(self):
         return Transaction(self.root, self.app).recover()
+
+    def test_revoked_lease_aborts_before_next_effect_or_journal_write(self):
+        for stage in ("fetch", "recheck", "stop", "apply", "restore", "start"):
+            for swallowed in (False, True):
+                with self.subTest(stage=stage, swallowed=swallowed):
+                    self.reset(initial=FIRST)
+                    self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                    save = self.tx._save
+                    writes = []
+                    revoked = []
+
+                    def record(db, entry):
+                        saved = save(db, entry)
+                        writes.append(entry.phase)
+                        return saved
+
+                    def revoke():
+                        lease = self.tx.current_lease()
+                        revoked.append((self.app.calls.copy(), writes.copy()))
+                        with patch.object(Path, "stat", side_effect=OSError("stat failed")):
+                            try:
+                                lease.assert_held(self.root)
+                            except RuntimeError:
+                                if not swallowed:
+                                    raise
+
+                    def fetch():
+                        if stage == "fetch":
+                            revoke()
+                        return self.root
+
+                    def recheck(release):
+                        if stage == "recheck":
+                            revoke()
+                        return True
+
+                    if stage == "restore":
+                        self.app.failures["apply"] = OSError()
+                    if stage not in ("fetch", "recheck"):
+                        method = getattr(self.app, stage)
+
+                        def effect(*args):
+                            result = method(*args)
+                            setattr(self.app, stage, method)
+                            revoke()
+                            return result
+
+                        setattr(self.app, stage, effect)
+
+                    with patch.object(self.tx, "_save", record), self.assertRaises(RuntimeError):
+                        self.tx.deploy_lazy(SECOND, fetch, recheck)
+                    self.assertEqual(revoked, [(self.app.calls, writes)])
+                    with self.assertRaises(RuntimeError):
+                        self.tx.current_lease()
+                    with patch.object(Path, "stat", side_effect=OSError("stat failed")):
+                        with self.assertRaises(RuntimeError):
+                            self.recover()
+                    self.assertEqual(revoked, [(self.app.calls, writes)])
+                    if stage in ("apply", "restore"):
+                        self.assertEqual(self.recover().status, "rolled_back")
+                    elif stage in ("stop", "start"):
+                        self.assertEqual(self.recover().status, "blocked")
+                    else:
+                        self.assertEqual(self.recover().status, "idle")
+
+    def test_copied_transaction_cannot_obtain_active_lease(self):
+        stop = self.app.stop
+
+        def check_owner():
+            lease = self.tx.current_lease()
+            other = copy.copy(self.tx)
+            with self.assertRaises(RuntimeError):
+                other.current_lease()
+            self.assertIs(self.tx.current_lease(), lease)
+            lease.assert_held(self.root)
+            return stop()
+
+        self.app.stop = check_owner
+        self.assertEqual(self.deploy().status, "deployed")
+        self.assertEqual(self.app.calls.count("stop"), 1)
+
+    def test_lease_lifetime_and_owner(self):
+        leases = []
+
+        def fetch():
+            lease = self.tx.current_lease()
+            leases.append(lease)
+            lease.assert_held(self.root)
+            with self.assertRaises(TypeError):
+                pickle.dumps(lease)
+            with self.assertRaises(RuntimeError):
+                lease.assert_held(self.root / "other")
+            with self.assertRaises(RuntimeError):
+                Transaction(self.root, self.app).current_lease()
+            with patch.object(os, "getpid", return_value=-1), self.assertRaises(RuntimeError):
+                lease.assert_held(self.root)
+            with ThreadPoolExecutor(1) as pool:
+                with self.assertRaises(RuntimeError):
+                    pool.submit(lease.assert_held, self.root).result()
+            if len(leases) > 1:
+                with self.assertRaises(RuntimeError):
+                    leases[0].assert_held(self.root)
+            return self.root
+
+        for target in (FIRST, SECOND):
+            self.assertEqual(self.tx.deploy_lazy(target, fetch, lambda _: True).status, "deployed")
+            with self.assertRaises(RuntimeError):
+                self.tx.current_lease()
+            with self.assertRaises(RuntimeError):
+                leases[-1].assert_held(self.root)
+
+    def test_lease_rejects_moved_lock_and_expires_on_error(self):
+        leases = []
+
+        def fetch():
+            lease = self.tx.current_lease()
+            leases.append(lease)
+            lock = self.root / "transaction.lock"
+            lease.assert_held(self.root)
+            with patch.object(Path, "stat", return_value=(self.root / "data").stat()):
+                with self.assertRaisesRegex(RuntimeError, "transaction lock changed"):
+                    lease.assert_held(self.root)
+            self.assertTrue(lock.exists())
+            with self.assertRaises(RuntimeError):
+                lease.assert_held(self.root)
+            raise Interrupted()
+
+        with self.assertRaises(Interrupted):
+            self.tx.deploy_lazy(FIRST, fetch, lambda _: True)
+        with self.assertRaises(RuntimeError):
+            leases[0].assert_held(self.root)
+
+    def test_resume_current_after_single_use_stop(self):
+        for manual in (False, True):
+            self.reset(initial=FIRST)
+            self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+            if manual:
+                self.deploy(SECOND)
+            self.app.calls.clear()
+            current = self.app.current()
+            before = self.app.data.read_text()
+            stop = self.app.stop
+
+            def resume():
+                self.tx.current_lease().assert_held(self.root)
+                stop()
+                return StopOutcome.RESUME_CURRENT
+
+            self.app.stop = resume
+            result = self.tx.rollback(SECOND) if manual else self.deploy(SECOND)
+            self.assertEqual(result.status, "deferred" if manual else "rolled_back")
+            self.assertEqual(result.reason, "resume_current")
+            self.assertEqual(self.app.current(), current)
+            self.assertEqual(self.app.data.read_text(), before + "+new")
+            self.assertEqual(self.app.calls.count("stop"), 1)
+            self.assertEqual(self.app.calls.count("start"), 1)
+            self.assertFalse(set(self.app.calls) & {"snapshot", "migrate", "restore", "apply", "switch"})
+            self.assertEqual(self.recover().status, "idle")
+
+    def test_resume_current_preserves_reason_after_running_error(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent):
+                self.reset(initial=FIRST)
+                self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                stop, running = self.app.stop, self.app.running
+                checks = 0
+
+                def resume():
+                    stop()
+                    return StopOutcome.RESUME_CURRENT
+
+                def check():
+                    nonlocal checks
+                    if not self.app.active:
+                        checks += 1
+                        if checks == 2 or (persistent and checks > 2):
+                            raise OSError("running unavailable")
+                    return running()
+
+                self.app.stop = resume
+                self.app.running = check
+                save = self.tx._save
+                saved = []
+
+                def record(db, entry):
+                    result = save(db, entry)
+                    saved.append(self.tx._read(db))
+                    return result
+
+                with patch.object(self.tx, "_save", record):
+                    result = self.deploy(SECOND)
+                self.assertEqual(self.app.calls.count("stop"), 1)
+                self.assertEqual(self.app.current(), FIRST)
+                self.assertFalse(set(self.app.calls) & {"snapshot", "migrate", "restore", "apply", "switch"})
+                if persistent:
+                    self.assertEqual(result.status, "blocked")
+                    self.assertEqual(self.recover().status, "blocked")
+                    self.assertEqual(self.recover().status, "blocked")
+                    self.assertIsNone(self.tx.allowed_release())
+                    self.assertNotIn("start", self.app.calls)
+                else:
+                    self.assertEqual((result.status, result.reason), ("rolled_back", "resume_current"))
+                    self.assertEqual((saved[-1].phase, saved[-1].reason), ("rolled_back", "resume_current"))
+                    self.assertEqual(self.recover().status, "idle")
+                    self.assertEqual(self.app.calls.count("start"), 1)
+                self.assertGreaterEqual(checks, 3)
+                self.assertEqual(self.app.calls.count("stop"), 1)
+
+    def test_resume_current_interrupted_at_boundaries(self):
+        for phase in ("before_return", "returning", "restarting", "launch", "started"):
+            self.reset(initial=FIRST)
+            self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+            stop = self.app.stop
+            save = self.tx._save
+
+            def resume():
+                stop()
+                return StopOutcome.RESUME_CURRENT
+
+            def interrupt(db, entry):
+                if phase == "before_return" and entry.phase == "returning":
+                    raise Interrupted()
+                result = save(db, entry)
+                if (phase == "launch" and entry.launching) or phase == entry.phase:
+                    raise Interrupted()
+                return result
+
+            self.app.stop = resume
+            if phase == "started":
+                self.app.failures["start"] = Interrupted()
+            with patch.object(self.tx, "_save", interrupt), self.assertRaises(Interrupted):
+                self.deploy(SECOND)
+            success = phase in ("returning", "restarting")
+            self.assertEqual(self.recover().status, "rolled_back" if success else "blocked")
+            self.assertEqual(self.recover().status, "idle" if success else "blocked")
+            self.assertEqual(self.app.calls.count("stop"), 1)
+            self.assertEqual(self.app.calls.count("start"), int(success or phase == "started"))
+            self.assertEqual(self.app.current(), FIRST)
+            self.assertNotIn("restore", self.app.calls)
+
+    def test_resume_current_rejects_unsafe_contexts(self):
+        for mode in ("ordinary", "unconfirmed", "emergency", "hold"):
+            with self.subTest(mode=mode):
+                self.reset(initial=FIRST)
+                self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=mode != "ordinary")
+                stop = self.app.stop
+
+                def resume():
+                    if mode != "unconfirmed":
+                        stop()
+                    return StopOutcome.RESUME_CURRENT
+
+                if mode in ("emergency", "hold"):
+                    self.app.compatibility = True
+
+                    def unhealthy(target):
+                        if mode == "emergency" or target == FIRST:
+                            self.app.stop = resume
+                        return False
+
+                    self.app.healthy = unhealthy
+                else:
+                    self.app.stop = resume
+                self.assertEqual(self.deploy(SECOND).status, "blocked")
+                calls = self.app.calls.copy()
+                self.assertEqual(self.recover().status, "blocked")
+                self.assertEqual(self.recover().status, "blocked")
+                self.assertEqual(self.app.calls, calls)
+                self.assertIsNone(self.tx.allowed_release())
+                self.assertEqual(calls.count("start"), {"ordinary": 0, "unconfirmed": 0,
+                                                        "emergency": 1, "hold": 2}[mode])
 
     def test_lazy_fetch_is_guarded_and_retryable(self):
         calls = []
