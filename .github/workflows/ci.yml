@@ -22,9 +22,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
-      - name: Build and install controller
+      - name: Build controller
+        run: python -m pip wheel --no-deps -w dist .
+      - name: Verify controller wheel against the checkout
+        run: python -I -B tools/verify_wheel.py dist
+      - name: Install controller
         run: |
-          python -m pip wheel --no-deps -w dist .
           python -m pip install --only-binary=:all: --find-links=dist --no-index toinex-pull-cd
           python -m pip install --only-binary=:all: cryptography jsonschema
           python -m pip check

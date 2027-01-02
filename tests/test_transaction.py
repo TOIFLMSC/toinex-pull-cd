@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from toinex_cd.transaction import Transaction, transaction_lock
+from toinex_cd.transaction import StopUncertain, Transaction, transaction_lock
 
 
 def release(letter):
@@ -34,6 +34,7 @@ class Installation:
         self.busy = False
         self.owned = True
         self.launching = False
+        self.awaiting_admission = False
         self.probing = False
         self.compatibility = False
         self.failures = {}
@@ -119,13 +120,20 @@ class Installation:
         return not self.active and not self.launching and self.current() == release
 
     def start(self):
-        if self.tx.allowed_release() != self.current():
+        if (self.tx.launching_release() or self.tx.allowed_release()) != self.current():
             raise AssertionError("launch not admitted")
         self.active = True
-        self.data.write_text(self.data.read_text() + "+new")
+        self.awaiting_admission = self.tx.launching_release() is not None
+        if not self.awaiting_admission:
+            self.data.write_text(self.data.read_text() + "+new")
         self.step("start")
 
     def healthy(self, release):
+        if self.awaiting_admission:
+            if self.tx.allowed_release() != release:
+                raise AssertionError("writer not admitted")
+            self.awaiting_admission = False
+            self.data.write_text(self.data.read_text() + "+new")
         self.step("health")
         return self.active and self.current() == release
 
@@ -149,6 +157,522 @@ class TransactionTests(unittest.TestCase):
 
     def recover(self):
         return Transaction(self.root, self.app).recover()
+
+    def test_lazy_fetch_is_guarded_and_retryable(self):
+        calls = []
+
+        def fetch():
+            calls.append("fetch")
+            self.assertEqual(self.app.calls, [])
+            self.assertEqual(self.tx.allowed_release(), "initial")
+            if len(calls) == 1:
+                raise OSError("offline")
+            return self.root
+
+        def deploy(target=FIRST):
+            return self.tx.deploy_lazy(target, fetch, lambda release: True)
+
+        self.app.busy = True
+        self.assertEqual(deploy().status, "deferred")
+        self.app.busy = False
+        with self.assertRaisesRegex(OSError, "offline"):
+            deploy()
+        self.assertEqual(self.app.calls, [])
+        self.assertEqual(deploy().status, "deployed")
+        self.assertEqual(deploy(FIRST.replace("-12-1-", "-12-2-")).status, "duplicate")
+        self.assertEqual(calls, ["fetch", "fetch"])
+
+    def test_lazy_skips_provider_on_recovery_and_pointer_drift(self):
+        self.app.failures["apply"] = Interrupted()
+        with self.assertRaises(Interrupted):
+            self.deploy()
+
+        def unexpected(*args):
+            self.fail("unexpected provider call")
+
+        def deploy():
+            return self.tx.deploy_lazy(SECOND, unexpected, unexpected)
+
+        self.assertEqual(deploy().status, "rolled_back")
+        self.app.calls.clear()
+        self.app.pointer.write_text("foreign")
+        self.assertEqual(deploy().reason, "unexpected_current")
+        self.app.pointer.write_text("initial")
+        self.assertEqual(self.recover().status, "blocked")
+        self.assertEqual(deploy().status, "blocked")
+        self.assertEqual(self.app.calls, [])
+
+    def test_lazy_fetch_holds_lock(self):
+        def fetch():
+            with self.assertRaises(BlockingIOError):
+                self.recover()
+            return self.root
+
+        self.assertEqual(self.tx.deploy_lazy(FIRST, fetch, lambda release: True).status, "deployed")
+
+    def test_uncertain_stop_is_terminal(self):
+        for operation in ("deploy", "manual", "emergency", "hold"):
+            for failure in (StopUncertain, Interrupted, TimeoutError):
+                for after in (False, True):
+                    with self.subTest(operation=operation, failure=failure, after=after):
+                        self.reset(initial=FIRST)
+                        self.tx = self.app.tx = Transaction(
+                            self.root, self.app, single_use_stop=failure is not StopUncertain)
+                        if operation != "deploy":
+                            self.deploy(SECOND)
+                        self.app.calls.clear()
+                        stop = self.app.stop
+
+                        def uncertain():
+                            if after:
+                                stop()
+                            else:
+                                self.app.calls.append("stop")
+                            raise failure()
+
+                        if operation in ("emergency", "hold"):
+                            self.app.compatibility = True
+
+                            def unhealthy(target):
+                                if operation == "emergency" or target == SECOND:
+                                    self.app.stop = uncertain
+                                return False
+
+                            self.app.healthy = unhealthy
+                        else:
+                            self.app.stop = uncertain
+
+                        def run():
+                            if operation == "manual":
+                                return self.tx.rollback(SECOND)
+                            return self.deploy(release("c"))
+
+                        if failure is Interrupted:
+                            with self.assertRaises(Interrupted):
+                                run()
+                        else:
+                            self.assertEqual(run().reason, "stop_uncertain")
+                        calls = self.app.calls.copy()
+                        self.app.current = self.app.running = lambda: self.fail("adapter touched")
+                        for result in (self.recover(), self.recover(), self.deploy(),
+                                       self.tx.rollback(SECOND)):
+                            self.assertEqual((result.status, result.reason), ("blocked", "stop_uncertain"))
+                        self.assertIsNone(self.tx.allowed_release())
+                        self.assertEqual(self.app.calls, calls)
+
+    def test_single_use_stop_intent_survives_crash_before_signal(self):
+        self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+        with patch.object(self.app, "stop", side_effect=Interrupted()), self.assertRaises(Interrupted):
+            self.deploy()
+        self.assertEqual(self.recover().reason, "stop_uncertain")
+        self.assertEqual(self.recover().reason, "stop_uncertain")
+        self.assertNotIn("stop", self.app.calls)
+        self.assertTrue(self.app.active)
+
+    def test_single_use_confirmed_stop_allows_deployment_and_return(self):
+        self.reset(initial=FIRST)
+        self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+        self.assertEqual(self.deploy(SECOND).status, "deployed")
+        self.app.compatibility = True
+        self.assertEqual(self.tx.rollback(SECOND).status, "rolled_back")
+        self.assertEqual(self.app.current(), FIRST)
+        self.assertTrue(self.app.active)
+
+    def test_recovery_keeps_single_use_for_new_process(self):
+        self.reset(initial=FIRST)
+        self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+        save = self.tx._save
+
+        def interrupt(db, entry):
+            saved = save(db, entry)
+            if entry.phase == "admitted":
+                raise Interrupted()
+            return saved
+
+        with patch.object(self.tx, "_save", interrupt), self.assertRaises(Interrupted):
+            self.deploy(SECOND)
+        self.app.failures.update(health=OSError(), stop=Interrupted())
+        with self.assertRaises(Interrupted):
+            self.recover()
+        for _ in range(2):
+            self.assertEqual(self.recover().status, "blocked")
+        self.assertEqual(self.app.calls.count("stop"), 2)
+        self.assertEqual(self.app.calls.count("start"), 1)
+
+    def test_uncertain_source_launch_never_stops_again(self):
+        for failure in (OSError, Interrupted):
+            self.reset(initial=FIRST)
+            self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+            self.app.failures["migrate"] = OSError()
+
+            def refuse():
+                self.assertEqual(self.tx.launching_release(), FIRST)
+                self.assertIsNone(self.tx.allowed_release())
+                self.app.active = True
+                raise failure()
+
+            self.app.start = refuse
+            if failure is Interrupted:
+                with self.assertRaises(Interrupted):
+                    self.deploy(SECOND)
+            else:
+                self.assertEqual(self.deploy(SECOND).status, "blocked")
+            for _ in range(2):
+                self.assertEqual(self.recover().status, "blocked")
+            self.assertEqual(self.app.calls.count("stop"), 1)
+            self.assertTrue(self.app.active)
+            self.assertIsNone(self.tx.allowed_release())
+            self.assertIsNone(self.tx.launching_release())
+
+    def test_no_effect_after_writer_returns(self):
+        for step in ("snapshot", "apply", "restore", "compatible", "recheck"):
+            with self.subTest(step=step):
+                self.reset(initial=FIRST)
+                self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                self.app.compatibility = True
+                if step == "restore":
+                    self.app.failures["verify"] = ValueError()
+                if step == "compatible":
+                    self.app.failures["health"] = OSError()
+                original = self.app.step
+
+                def drift(name):
+                    original(name)
+                    if name == step:
+                        self.app.active = True
+
+                def recheck(target):
+                    if "probe_stop" in self.app.calls:
+                        drift("recheck")
+                    return True
+
+                self.app.step = drift
+                self.assertEqual(self.deploy(SECOND, recheck).status, "blocked")
+                self.assertEqual(self.recover().status, "blocked")
+                self.assertEqual(self.app.current(), FIRST if step in ("snapshot", "apply") else SECOND)
+                self.assertEqual(self.app.calls[-1], step)
+                self.assertIsNone(self.tx.allowed_release())
+
+    def test_single_use_writer_reappears(self):
+        for when in ("early", "migrate", "interrupted"):
+            with self.subTest(when=when):
+                self.reset()
+                self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                running = self.app.running
+
+                def status():
+                    if when == "early" and self.app.calls.count("stop") == 1 and not self.app.active:
+                        self.app.active = True
+                        return False
+                    return running()
+
+                def migrate(release):
+                    self.app.step("migrate")
+                    self.app.active = True
+                    if when == "interrupted":
+                        raise Interrupted()
+
+                self.app.running = status
+                if when != "early":
+                    self.app.migrate = migrate
+                if when == "interrupted":
+                    with self.assertRaises(Interrupted):
+                        self.deploy()
+                else:
+                    self.assertEqual(self.deploy().status, "blocked")
+                for _ in range(2):
+                    self.assertEqual(self.recover().status, "blocked")
+                self.assertEqual(self.app.calls.count("stop"), 1)
+                self.assertNotIn("start", self.app.calls)
+                self.assertTrue(self.app.active)
+                self.assertIsNone(self.tx.allowed_release())
+
+    def test_regular_adapter_can_stop_reappearing_writer(self):
+        def migrate(release):
+            self.app.active = True
+
+        self.app.migrate = migrate
+        self.assertEqual(self.deploy().status, "blocked")
+        self.assertEqual(self.app.calls.count("stop"), 2)
+        self.assertFalse(self.app.active)
+        self.assertEqual(self.recover().status, "blocked")
+
+    def test_writer_reappears_during_code_return(self):
+        for manual in (True, False):
+            for interrupted in (True, False):
+                with self.subTest(manual=manual, interrupted=interrupted):
+                    self.reset(initial=FIRST)
+                    self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                    self.deploy(SECOND)
+                    self.app.calls.clear()
+
+                    def compatible(target):
+                        if interrupted and manual:
+                            return True
+                        self.app.active = True
+                        if interrupted and not manual:
+                            raise Interrupted()
+                        return True
+
+                    self.app.compatible = compatible
+                    save = self.tx._save
+
+                    def commit(db, entry):
+                        result = save(db, entry)
+                        if interrupted and entry.phase == "manual_switch":
+                            self.app.active = True
+                            raise Interrupted()
+                        return result
+
+                    if manual:
+                        with patch.object(self.tx, "_save", commit):
+                            if interrupted:
+                                with self.assertRaises(Interrupted):
+                                    self.tx.rollback(SECOND)
+                            else:
+                                self.assertEqual(self.tx.rollback(SECOND).status, "blocked")
+                    else:
+                        self.app.failures["health"] = OSError()
+                        if interrupted:
+                            with self.assertRaises(Interrupted):
+                                self.deploy(release("c"))
+                        else:
+                            self.assertEqual(self.deploy(release("c")).status, "blocked")
+                    for _ in range(2):
+                        self.assertEqual(self.recover().status, "blocked")
+                    self.assertEqual(self.app.calls.count("stop"), 1 if manual else 2)
+                    self.assertEqual(self.app.calls.count("start"), 0 if manual else 1)
+                    self.assertTrue(self.app.active)
+                    self.assertIsNone(self.tx.allowed_release())
+
+    def test_single_use_new_instance_can_be_stopped_on_failed_health(self):
+        self.reset(initial=FIRST)
+        self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+        self.app.compatibility = True
+        self.app.failures["health"] = OSError()
+        self.assertEqual(self.deploy(SECOND).status, "rolled_back")
+        self.assertEqual(self.app.calls.count("stop"), 2)
+        self.assertEqual(self.app.calls.count("start"), 2)
+        self.assertEqual(self.app.current(), FIRST)
+        self.assertTrue(self.app.active)
+
+    def test_stop_intent_write_error_never_signals(self):
+        for operation in ("deploy", "manual", "emergency", "hold"):
+            for committed in (False, True):
+                with self.subTest(operation=operation, committed=committed):
+                    self.reset(initial=FIRST)
+                    self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                    if operation != "deploy":
+                        self.deploy(SECOND)
+                    self.app.calls.clear()
+                    save = self.tx._save
+
+                    def fail(db, entry):
+                        if entry.phase == "stop_intent" and (
+                            operation in ("deploy", "manual")
+                            or (operation == "emergency" and entry.current == release("c"))
+                            or (operation == "hold" and self.app.calls.count("stop") == 2)
+                        ):
+                            if committed:
+                                save(db, entry)
+                            raise sqlite3.OperationalError("journal")
+                        return save(db, entry)
+
+                    if operation in ("emergency", "hold"):
+                        self.app.compatibility = True
+                        self.app.healthy = lambda target: False
+                    with patch.object(self.tx, "_save", fail):
+                        with self.assertRaises(sqlite3.OperationalError):
+                            if operation == "manual":
+                                self.tx.rollback(SECOND)
+                            else:
+                                self.deploy(SECOND if operation == "deploy" else release("c"))
+                    calls = self.app.calls.copy()
+                    self.assertEqual(calls.count("stop"), {"deploy": 0, "manual": 0,
+                                                          "emergency": 1, "hold": 2}[operation])
+                    self.assertTrue(self.app.active)
+                    for _ in range(2):
+                        self.assertEqual(self.recover().status, "blocked")
+                    self.assertEqual(self.app.calls, calls)
+                    self.assertIsNone(self.tx.allowed_release())
+
+    def test_refusal_journal_error_keeps_source_running(self):
+        for operation in ("manual", "emergency", "hold"):
+            for committed in (False, True):
+                with self.subTest(operation=operation, committed=committed):
+                    self.reset(initial=FIRST)
+                    self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                    self.deploy(SECOND)
+                    self.app.calls.clear()
+                    save = self.tx._save
+
+                    def refuse():
+                        self.app.calls.append("refused")
+                        return False
+
+                    def unhealthy(target):
+                        if operation == "emergency" or target == SECOND:
+                            self.app.stop = refuse
+                        return False
+
+                    def fail(db, entry):
+                        if entry.reason in ("busy", "stop_refused"):
+                            if committed:
+                                save(db, entry)
+                            raise sqlite3.OperationalError("refusal")
+                        return save(db, entry)
+
+                    if operation == "manual":
+                        self.app.stop = refuse
+                    else:
+                        self.app.compatibility = True
+                        self.app.healthy = unhealthy
+                    with patch.object(self.tx, "_save", fail), self.assertRaises(sqlite3.OperationalError):
+                        if operation == "manual":
+                            self.tx.rollback(SECOND)
+                        else:
+                            self.deploy(release("c"))
+                    for _ in range(2):
+                        self.recover()
+                    self.assertEqual(self.app.calls.count("refused"), 1)
+                    self.assertTrue(self.app.active)
+                    self.assertEqual(self.app.calls.count("stop"), {"manual": 0, "emergency": 1, "hold": 2}[operation])
+
+    def test_manual_refusal_rechecks_running_without_restart(self):
+        for value in (False, TimeoutError()):
+            self.reset(initial=FIRST)
+            self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+            self.deploy(SECOND)
+            self.app.calls.clear()
+            save = self.tx._save
+
+            def inject(db, entry):
+                saved = save(db, entry)
+                if entry.phase == "returning" and entry.reason == "busy":
+                    self.app.running = lambda: value
+                    if isinstance(value, Exception):
+                        self.app.running = lambda: self.app.step("running")
+                        self.app.failures["running"] = value
+                return saved
+
+            self.app.stop = lambda: False
+            with patch.object(self.tx, "_save", inject):
+                self.assertEqual(self.tx.rollback(SECOND).status, "blocked")
+            for _ in range(2):
+                self.assertEqual(self.recover().status, "blocked")
+            self.assertNotIn("start", self.app.calls)
+            self.assertTrue(self.app.active)
+
+    def test_recovery_read_failure_does_not_guess_phase(self):
+        self.reset(initial=FIRST)
+        self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+        with patch.object(self.app, "stop", side_effect=Interrupted()), self.assertRaises(Interrupted):
+            self.deploy(SECOND)
+        calls = self.app.calls.copy()
+        with patch.object(Transaction, "_read", side_effect=sqlite3.OperationalError("read")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.recover()
+        self.assertEqual(self.recover().reason, "stop_uncertain")
+        self.assertEqual(self.recover().reason, "stop_uncertain")
+        self.assertEqual(self.app.calls, calls)
+
+    def test_refusal_delete_error_never_signals_twice(self):
+        for committed in (False, True):
+            self.reset(initial=FIRST)
+            self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+            self.app.stop = lambda: self.app.calls.append("stop") or False
+            connect = self.tx._connect
+
+            class Fault:
+                def __init__(self):
+                    self.db = connect()
+
+                def __getattr__(self, name):
+                    return getattr(self.db, name)
+
+                def __enter__(self):
+                    return self.db.__enter__()
+
+                def __exit__(self, *args):
+                    return self.db.__exit__(*args)
+
+                def execute(self, sql, *args):
+                    if sql.startswith("DELETE FROM attempts"):
+                        if committed:
+                            self.db.execute(sql, *args)
+                            self.db.commit()
+                        raise sqlite3.OperationalError("delete")
+                    return self.db.execute(sql, *args)
+
+            with patch.object(self.tx, "_connect", Fault):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.deploy(SECOND)
+            for _ in range(2):
+                self.assertEqual(self.recover().status, "idle" if committed else "blocked")
+            self.assertEqual(self.app.calls.count("stop"), 1)
+            self.assertTrue(self.app.active)
+            self.assertEqual(self.tx.allowed_release(), FIRST if committed else None)
+
+    def test_duplicate_checks_actual_pointer_before_returning(self):
+        self.deploy()
+        self.app.calls.clear()
+        self.app.pointer.write_text("foreign")
+
+        def unexpected(*args):
+            self.fail("provider called")
+
+        target = FIRST.replace("-12-1-", "-12-2-")
+        result = self.tx.deploy_lazy(target, unexpected, unexpected)
+        self.assertEqual((result.status, result.reason), ("blocked", "unexpected_current"))
+        self.assertIsNone(self.tx.allowed_release())
+        self.assertEqual(self.recover().status, "blocked")
+        self.assertEqual(self.app.calls, [])
+
+    def test_single_use_precheck_or_refusal_never_repeats_stop(self):
+        for mode in ("deploy", "manual", "emergency"):
+            for refusal in (False, True):
+                with self.subTest(mode=mode, refusal=refusal):
+                    self.reset(initial=FIRST)
+                    self.tx = self.app.tx = Transaction(self.root, self.app, single_use_stop=True)
+                    if mode != "deploy":
+                        self.deploy(SECOND)
+                    self.app.calls.clear()
+
+                    def inject():
+                        if refusal:
+                            def refuse():
+                                self.app.calls.append("stop")
+                                self.app.running = lambda: self.app.step("running")
+                                self.app.failures["running"] = TimeoutError()
+                                return False
+
+                            self.app.stop = refuse
+                        else:
+                            owns = self.app.owns_process
+
+                            def fail_once(target):
+                                self.app.owns_process = owns
+                                raise TimeoutError()
+
+                            self.app.owns_process = fail_once
+
+                    if mode == "emergency":
+                        def unhealthy(target):
+                            inject()
+                            return False
+
+                        self.app.healthy = unhealthy
+                        result = self.deploy(release("c"))
+                    else:
+                        inject()
+                        result = self.tx.rollback(SECOND) if mode == "manual" else self.deploy(SECOND)
+                    self.assertEqual(result.status, "blocked")
+                    self.app.running = lambda: self.app.active
+                    for _ in range(2):
+                        self.assertEqual(self.recover().status, "blocked")
+                    self.assertEqual(self.app.calls.count("stop"), int(refusal) + int(mode == "emergency"))
+                    self.assertTrue(self.app.active)
+                    self.assertIsNone(self.tx.allowed_release())
 
     def test_success_history_and_deduplication(self):
         self.assertEqual(self.deploy().status, "deployed")

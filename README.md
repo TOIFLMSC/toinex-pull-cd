@@ -13,7 +13,13 @@ python -m pip install -e ".[test]"
 python -m unittest discover -s tests -v
 toinex-cd check examples/profile.json
 python -m pip wheel --no-deps -w dist .
+python -I -B tools/verify_wheel.py dist
 ```
+
+Build in a fresh checkout with an empty output directory. Reusing a build tree across
+branches can include modules removed from the current branch. The wheel check compares
+the file list, source bytes and license with this checkout before installation. It assumes
+a trusted build environment and does not authenticate externally supplied wheels.
 
 The example explicitly disables staging and uses placeholder identifiers and digests. The check validates the local profile only. The [CI workflow](.github/workflows/ci.yml) builds a wheel and exercises the CLI on Ubuntu and Windows.
 
@@ -32,6 +38,8 @@ The default is a single check. Exit status zero means `verified` or `unchanged`.
 
 ## Contracts
 
+- [Production controller](docs/controller.md) connects artifact selection to a single installation.
+- [Local admission](docs/admission.md) describes how to pause updates or authorize a verified build.
 - [Profile and artifact selection](docs/selection.md) covers the trust boundary and conditions for accepting a push.
 - [Build and verify a package](docs/bundle.md) describes the ZIP format, file limits and integrity checks.
 - [Authenticate with a GitHub App](docs/github-app.md) and [fetch a private artifact](docs/github-http.md) describe token scope and transport.
