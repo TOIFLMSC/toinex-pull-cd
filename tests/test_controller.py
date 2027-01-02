@@ -24,7 +24,8 @@ class ControllerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.base = Path(directory.name)
+        # Transaction resolves its root, including short Windows TEMP aliases.
+        self.base = Path(directory.name).resolve(strict=True)
         self.root = self.base / "state"
         self.root.mkdir(mode=0o700)
         self.app = Installation(self.root)
